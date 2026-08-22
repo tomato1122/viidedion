@@ -506,21 +506,21 @@ CREATE TABLE post_trust_scores (
      `h3_cell_centers`（セルごとに1行）を引く形にしたので、
      **投稿ごとにジッターを入れる場所が構造として存在しない**
    - 座標を返してよいのは `v_post_location_public` だけ
-1b. ~~**SEC-VOTE-02 / SEC-TRUST-02 がスキーマ側で成立しない問題**~~
+2. ~~**SEC-VOTE-02 / SEC-TRUST-02 がスキーマ側で成立しない問題**~~
    **✅ 完了（`0015_vote_weight_and_held.sql`）**
    - `votes_weight_ck` が `weight > 0` を要求していて、SEC-VOTE-02 の weight 0 が
      そもそも INSERT できなかった。緩和に加えて、weight 0 を `vote_count` に
      数えないよう `apply_vote` を直した（数えるとシャドウバン票でもスコアが動く）
    - SEC-TRUST-02 の保留帯が `band` を保存するだけで、非公開にする経路が無かった。
      トリガで `posts.status = 'hidden'` に合流させ、公開ビュー4本が `status` を見るようにした
-2. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
+3. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
    テストだけ書いておく（実装がテストを追う形にする）
-3. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
-4. **SEC-API-02 のレート制限**（T-19 内）
-5. **SEC-VOTE-01 のペアトークン**（T-19 内）
-6. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
+4. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
+5. **SEC-API-02 のレート制限**（T-19 内）
+6. **SEC-VOTE-01 のペアトークン**（T-19 内）
+7. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
    残るのは `post_integrity_checks` の生値を `calc_trust_score()` の入力 jsonb に
    組み立てる部分と、`device_attestation` の有効化（T-20 のクライアント実装後）
-7. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
+8. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
 
 各PRは対応する SEC-ID を本文に記載し、受け入れ条件のテストを含めること。
