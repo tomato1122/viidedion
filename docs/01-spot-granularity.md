@@ -502,7 +502,8 @@ URLと称号が切れる。`post_spot_assignment` を引けば厳密に決まる
 
 - `ranking_entries` に `UNIQUE (period_id, grain_version_id, post_id)` —— 1投稿に順位は1つだけ
 - `post_discovery_labels` の主キーが同じ3列 —— 発見表現も1つだけ
-- `v_post_recognition` が両者を UNION —— **APIはこのビューだけを見る。投稿1件につき必ず1行返る**
+- `v_post_recognition` が両者を UNION —— **APIはこのビューだけを見る。公開中の投稿1件につき
+  必ず1行返る**。非公開（`posts.status='hidden'`）の投稿は0行になる（`0015`。docs/04 SEC-TRUST-02）
 
 `ranking_entries` に `facet_level` を足したのは、level 2 で軸を落として `weather` が NULL になった行と、天候が本当に不明だった level 1 の行が同じキーに潰れるのを防ぐため。
 
