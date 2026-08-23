@@ -374,25 +374,13 @@ def refresh_spot_counters(cur: psycopg.Cursor, spot_id: UUID | str) -> None:
 
     希少性②の対数逓減（`calc_rarity_score` の `p_spot_post_count`）と
     `v_grain_health` の指標がこの値を読むので、ずれると採点と監視が両方狂う。
+
+    数え直しの本体は SQL 側の `recount_spot_stats()`（`0016`）に置いてある。
+    非公開（`hidden`）を母数から外す条件を持つのがこの1箇所だけになるように
+    するため。投稿を非公開にしたときはトリガが同じ関数を呼ぶので、
+    ここを通らない経路でもカウンタは合う。
     """
-    cur.execute(
-        """
-        UPDATE spots s SET
-            post_count          = COALESCE(c.n, 0),
-            distinct_user_count = COALESCE(c.u, 0),
-            first_post_at       = c.first_at,
-            last_post_at        = c.last_at
-          FROM (
-            SELECT count(*) AS n, count(DISTINCT p.author_id) AS u,
-                   min(p.captured_at) AS first_at, max(p.captured_at) AS last_at
-              FROM post_spot_assignment a
-              JOIN posts p ON p.id = a.post_id
-             WHERE a.spot_id = %s
-          ) c
-         WHERE s.id = %s
-        """,
-        (spot_id, spot_id),
-    )
+    cur.execute("SELECT recount_spot_stats(%s)", (spot_id,))
 
 
 def bind_post(

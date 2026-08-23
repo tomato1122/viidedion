@@ -317,7 +317,7 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `spot_alias` | 旧URL・旧名・旧外部ID。§8 | なし |
 | `spot_lineage` | 分割・統合の履歴。§8 | — |
 | `spot_source` | 出自とライセンス条件（T-05 の置き場） | なし |
-| `spots` | スポット実体（kind, centroid, h3_index, display_name） | **あり** |
+| `spots` | スポット実体（kind, centroid, h3_index, display_name, post_count） | **あり** |
 | `ranking_facet_levels` | ランキングの粗さの階段の定義。§9 | なし |
 | `grain_recalc_runs` | 再計算のフェーズとカーソル。§4.3 | **あり** |
 | `post_discovery_labels` | 順位が付かなかった投稿の発見表現。§9 | **あり** |
@@ -332,6 +332,23 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `poi_reference` | 自前に取り込んだ景観POI（OSM抽出）。§10 | なし（再計算で再利用） |
 | `poi_extract_versions` | POI抽出のスナップショット。§10.3 | — |
 | `spot_poi_cache` | 外部POI応答のキャッシュ。**MVPでは未使用**（ADR-001）。保持上限180日を CHECK 制約で強制 | なし |
+
+### `spots` のカウンタが数える母数
+
+`post_count` / `distinct_user_count` は紐付け（`post_spot_assignment`）を**数え直して**作る。
+加算しないのは、同じ投稿を再解決しても二重に数えないため（§4.3 の冪等性）と、
+DBSCAN昇格（§1.3）が投稿を別スポットへ張り替えても整合するため。
+
+**非公開（`posts.status='hidden'`）の投稿は数えない**（`0016`）。この値は
+希少性②の対数逓減の母数（`calc_rarity_score` の `p_spot_post_count`）と
+§9.4 の `new_scenery` 判定に入るので、非公開にした投稿が残っていると
+**他人のスポットに投稿を流し込むだけで、そのスポット全員の希少性を下げられる**。
+
+一方 **進行中の投稿（`pending` 〜 `scored`）は数える**。これらは公開に向かう途中で、
+除くと解決フローが紐付けた直後の数え直しが常に0件になり、公開のたびに値が飛ぶ。
+
+数え直しの本体は `recount_spot_stats()` の1本だけ。`hidden` への出入りでトリガが呼ぶので、
+再計算ジョブを待たずにカウンタが合う。
 
 ### なぜ H3インデックスをアプリ側で計算するか
 

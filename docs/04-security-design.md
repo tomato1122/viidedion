@@ -211,6 +211,29 @@ commit されないまま 1時間経過した `posts.status='pending'` は行を
   APIが返してよいランキング情報は `v_post_display` ビュー由来のみ
 - 存在推測対策: 他人の非公開投稿への GET は 403 ではなく **404** を返す（存在自体を秘匿）
 
+#### APIが読んでよいビューの一覧
+
+**表を引かずに書かないこと。** 「公開ビューだから安全」ではなく、
+**この表に載っているものだけ**が公開してよい。テーブルを直接引くAPIは作らない。
+
+| ビュー | API | 何のために |
+|---|---|---|
+| `v_post_display` | ✅ | 投稿の相対順位・上位%。**生の点は入っていない** |
+| `v_post_recognition` | ✅ | 順位 or 発見表現。**画面はこれを見る**（順位の有無で分岐しない） |
+| `v_post_location_public` | ✅ | 劣化済みの表示座標。**生座標を返してよい経路はここだけ**（SEC-PRIV-02） |
+| `v_spot_titles` | ✅ | 称号（1位のみ）。`ranking_entries` を直接引かないためのビュー |
+| `v_spot_public` | ✅ | スポットの公開情報・件数。ODbL の帰属表示もここから取る |
+| `v_user_personal_best` | ✅ | 自分の過去ベスト。**点を持たない版**。表示ポリシーの主軸（docs/00 §3） |
+| `v_post_total_score` | ❌ | 生の合計点。内部専用 |
+| `v_user_personal_best_internal` | ❌ | 過去ベストの**点付き**。内部専用。`_internal` の付かない方と取り違えない |
+| `v_post_integrity` | ❌ | 不正判定の結果。返すと攻撃者への正解フィードバックになる |
+| `v_user_trust_ewma` | ❌ | 信頼度。同上 |
+| `v_grain_health` / `v_recalc_progress` / `v_poi_license_compliance` / `v_user_privacy_zone_summary` | ❌ | 運用・監視用 |
+
+`v_user_personal_best` と `v_user_personal_best_internal` を分けてあるのは（`0012`）、
+表示ポリシーが「自分の過去ベスト更新を主軸に置く」と言う一方で
+「生の合計点は非公開」でもあるため。**更新されたことは見せ、点は見せない。**
+
 ### SEC-API-04（SHOULD）Webフロントエンドを持つ場合のヘッダ
 
 `Content-Security-Policy`（default-src 'self' + 画像CDN）、`X-Content-Type-Options: nosniff`、
@@ -359,6 +382,24 @@ trust_score ∈ [0.0, 1.0]。基準値 0.6 から各シグナルを加減算し 
 **保留から出ても自動では公開に戻さない。** 転載検出で `hidden` にした投稿を trust の再計算が
 勝手に公開してしまうため。復帰はレビューを通す。レビューキューは既存の部分索引
 （`post_trust_band_idx`）でそのまま引ける。
+
+**非公開にした投稿はスポットの統計からも外す（`0016`）。** `spots.post_count` /
+`distinct_user_count` は紐付けを数え直して作るが、**`posts.status` で絞っていなかった**ため、
+非公開にした投稿がスポットに残り続けていた。効く先が4つある:
+
+1. `calc_rarity_score` の `p_spot_post_count`（希少性②の対数逓減の母数）
+2. `rebuild_ranking_entries` の `new_scenery` 判定（`post_count <= 閾値`）
+3. `v_spot_public.post_count` / `distinct_user_count`（公開ビュー）
+4. `v_grain_health` の粒度判断指標
+
+3 は見えない投稿の存在が件数として漏れる。**1・2 のほうが重い** ——
+他人のスポットに投稿を流し込んで自分が保留帯に落ちても、そのスポットの累計投稿数は
+増えたままなので、希少性ボーナスは**そのスポットの全員に対して**下がり続ける。
+**攻撃者の投稿だけが消えて被害がスポットに残る**形になり、非公開化が抑止にならない。
+
+数え直しは `recount_spot_stats()` の1本に寄せ、`posts.status` が `hidden` に出入りした
+時点でトリガが呼ぶ。次の再計算を待たない。進行中の投稿（`pending` 〜 `scored`）は
+数え続ける —— 除くと、解決フローが紐付けた直後の数え直しが常に0件になるため。
 
 ### SEC-TRUST-03（MUST）スキーマ
 
@@ -513,14 +554,21 @@ CREATE TABLE post_trust_scores (
      数えないよう `apply_vote` を直した（数えるとシャドウバン票でもスコアが動く）
    - SEC-TRUST-02 の保留帯が `band` を保存するだけで、非公開にする経路が無かった。
      トリガで `posts.status = 'hidden'` に合流させ、公開ビュー4本が `status` を見るようにした
-3. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
+3. ~~**非公開の投稿がスポットの統計に残る**~~
+   **✅ 完了（`0016_spot_counts_exclude_hidden.sql`）**
+   - 2 で `hidden` が日常的な状態になったことで表面化した。`spots.post_count` /
+     `distinct_user_count` が `posts.status` を見ておらず、非公開の投稿が
+     希少性②の母数・`new_scenery` 判定・公開ビューの件数に残っていた
+   - 数え直しを `recount_spot_stats()` に一本化し、`hidden` への出入りで
+     トリガが呼ぶようにした。Python 側（`core/spots.py`）も同じ関数を呼ぶ
+4. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
    テストだけ書いておく（実装がテストを追う形にする）
-4. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
-5. **SEC-API-02 のレート制限**（T-19 内）
-6. **SEC-VOTE-01 のペアトークン**（T-19 内）
-7. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
+5. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
+6. **SEC-API-02 のレート制限**（T-19 内）
+7. **SEC-VOTE-01 のペアトークン**（T-19 内）
+8. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
    残るのは `post_integrity_checks` の生値を `calc_trust_score()` の入力 jsonb に
    組み立てる部分と、`device_attestation` の有効化（T-20 のクライアント実装後）
-8. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
+9. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
 
 各PRは対応する SEC-ID を本文に記載し、受け入れ条件のテストを含めること。

@@ -331,6 +331,10 @@ MVPの構成目標は **固定費をPostgreSQLと採点ワーカーの2つだけ
 | 粒度再計算ジョブ | `jobs/` | `core/recalc.py` | ✅ 実装済み（T-21） |
 | ランキング再生成 | pg_cron | `rebuild_ranking_entries`（SQL） | ✅ 実装済み |
 
+**APIが読んでよいビューの一覧は `docs/04 §4`（SEC-API-03）にある。** `api/` を書き始める前に
+必ず引くこと。公開ビューと内部ビューは名前が似ていて（`v_user_personal_best` と
+`v_user_personal_best_internal`）、取り違えると生の合計点が外に出る。
+
 ### デプロイ単位の分け方
 
 ```

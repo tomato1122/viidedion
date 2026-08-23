@@ -1640,6 +1640,121 @@ END;
 $$;
 
 
+-- ---------------------------------------------------------------------------
+-- 29. 0016 非公開の投稿はスポットの統計から外れる
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 29. 0016 非公開の投稿はスポットの統計から外れる =='
+
+DO $$
+DECLARE
+    v_spot   uuid;
+    v_post   uuid;
+    v_before int;
+    v_users_before int;
+    v_after  int;
+    v_users_after  int;
+BEGIN
+    -- 公開中の投稿が紐付いているスポットを1つ取る
+    SELECT a.spot_id, a.post_id INTO v_spot, v_post
+      FROM post_spot_assignment a
+      JOIN posts p ON p.id = a.post_id
+     WHERE p.status = 'published'
+     LIMIT 1;
+
+    IF v_spot IS NULL THEN
+        RAISE NOTICE '  skip 公開中の紐付きが無いため省略';
+        RETURN;
+    END IF;
+
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count, distinct_user_count INTO v_before, v_users_before
+      FROM spots WHERE id = v_spot;
+    PERFORM assert_true(v_before > 0, '前提: 公開中の投稿が数えられている');
+
+    -- 非公開にすると、数え直しを明示的に呼ばなくてもカウンタが下がる
+    UPDATE posts SET status = 'hidden' WHERE id = v_post;
+    SELECT post_count, distinct_user_count INTO v_after, v_users_after
+      FROM spots WHERE id = v_spot;
+
+    PERFORM assert_eq(v_after, v_before - 1,
+        '非公開にすると post_count が減る（希少性②の母数に残さない）');
+    PERFORM assert_true(v_users_after <= v_users_before,
+        '非公開にすると distinct_user_count は増えない（訪問者の存在を漏らさない）');
+
+    -- 公開に戻せば元に戻る（レビューで復帰させた投稿が数え落とされない）
+    UPDATE posts SET status = 'published' WHERE id = v_post;
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before,
+        '公開に戻すと post_count も戻る');
+
+    -- 進行中の投稿は数え続ける（除くと解決フロー直後の数え直しが常に0になる）
+    UPDATE posts SET status = 'scored' WHERE id = v_post;
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before,
+        '公開前（scored）の投稿は母数に数える');
+
+    UPDATE posts SET status = 'published' WHERE id = v_post;
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 30. 0016 保留帯の判定から統計の訂正までが1回でつながる
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 30. 0016 保留帯の判定から統計の訂正までが1回でつながる =='
+
+DO $$
+DECLARE
+    v_spot   uuid;
+    v_post   uuid;
+    v_before int;
+    v_after  int;
+BEGIN
+    -- 公開ビューに出る（= active な粒度バージョンの）スポットを選ぶ。
+    -- v_spot_public は active の実体しか返さないため
+    SELECT a.spot_id, a.post_id INTO v_spot, v_post
+      FROM post_spot_assignment a
+      JOIN posts p ON p.id = a.post_id
+      JOIN v_spot_public v ON v.spot_id = a.spot_id
+     WHERE p.status = 'published'
+     LIMIT 1;
+
+    IF v_spot IS NULL THEN
+        RAISE NOTICE '  skip 公開ビューに出る紐付きが無いため省略';
+        RETURN;
+    END IF;
+
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count INTO v_before FROM spots WHERE id = v_spot;
+
+    -- trust の保留帯を書き込むだけで、非公開化（0015）と数え直し（0016）が
+    -- 連鎖する。ここが切れると「攻撃者の投稿だけ消えて被害が残る」に戻る
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_post,
+            (SELECT id FROM trust_rulesets WHERE is_active LIMIT 1),
+            0.10, '{}'::jsonb, 'held')
+    ON CONFLICT (post_id) DO UPDATE SET trust_score = 0.10, band = 'held';
+
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before - 1,
+        '保留帯の判定だけでスポットの母数から外れる（SEC-TRUST-02）');
+    PERFORM assert_eq(
+        (SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '前提: 保留帯の投稿は非公開になっている');
+
+    -- 公開ビューにも件数が漏れない
+    PERFORM assert_eq(
+        (SELECT post_count FROM v_spot_public
+          WHERE spot_id = v_spot),
+        v_before - 1,
+        '公開ビューの件数にも非公開の投稿を含めない');
+END;
+$$;
+
+
 \echo ''
 \echo 'ALL SMOKE TESTS PASSED'
 ROLLBACK;
