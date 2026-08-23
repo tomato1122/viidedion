@@ -1755,6 +1755,88 @@ END;
 $$;
 
 
+-- ---------------------------------------------------------------------------
+-- 31. 公開ビューが持つべき列（ビューを作り直したときの取りこぼし検出）
+--
+-- 0015 で v_post_display を作り直したとき、0009 で足した4列が消えた。
+-- DROP + CREATE は CREATE OR REPLACE と違って「列が減った」ことを弾かない。
+-- 列の集合をここに書いておき、作り直しのたびに突き合わせる。
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 31. 公開ビューが持つべき列 =='
+
+DO $$
+DECLARE
+    v_missing text;
+BEGIN
+    -- docs/04 §4「APIが読んでよいビューの一覧」に載せた6本を、
+    -- 画面が必要とする列とセットで固定する
+    FOR v_missing IN
+        SELECT x.view_name || '.' || x.col
+          FROM (VALUES
+            -- v_post_display: 順位・部門・スポットへの導線
+            ('v_post_display', 'post_id'), ('v_post_display', 'spot_name'),
+            ('v_post_display', 'visible_rank'), ('v_post_display', 'visible_top_percentile'),
+            ('v_post_display', 'facet_post_count'), ('v_post_display', 'is_facet_top'),
+            ('v_post_display', 'facet_level'), ('v_post_display', 'facet_label'),
+            ('v_post_display', 'spot_identity_id'), ('v_post_display', 'spot_slug'),
+            -- v_post_recognition: 順位と発見表現の UNION（画面はこれを見る）
+            ('v_post_recognition', 'post_id'), ('v_post_recognition', 'recognition'),
+            ('v_post_recognition', 'spot_slug'), ('v_post_recognition', 'facet_level'),
+            ('v_post_recognition', 'discovery_kind'), ('v_post_recognition', 'discovery_detail'),
+            -- v_post_location_public: 劣化済み座標を返してよい唯一の経路
+            ('v_post_location_public', 'display_location'),
+            ('v_post_location_public', 'display_spot_name'),
+            ('v_post_location_public', 'spot_slug'),
+            -- v_spot_titles: 称号
+            ('v_spot_titles', 'spot_identity_id'), ('v_spot_titles', 'slug'),
+            ('v_spot_titles', 'spot_name'), ('v_spot_titles', 'rank'),
+            -- v_spot_public: スポット詳細
+            ('v_spot_public', 'slug'), ('v_spot_public', 'display_name'),
+            ('v_spot_public', 'attribution_text'), ('v_spot_public', 'post_count'),
+            -- v_user_personal_best: 過去ベスト（点を持たない版）
+            ('v_user_personal_best', 'author_id'), ('v_user_personal_best', 'best_post_id'),
+            ('v_user_personal_best', 'achieved_at')
+          ) AS x(view_name, col)
+         WHERE NOT EXISTS (
+            SELECT 1 FROM information_schema.columns c
+             WHERE c.table_schema = 'public'
+               AND c.table_name   = x.view_name
+               AND c.column_name  = x.col
+         )
+    LOOP
+        RAISE EXCEPTION '公開ビューの列が欠けている: %', v_missing;
+    END LOOP;
+
+    PERFORM assert_true(true, '公開ビューが画面に必要な列を持っている');
+END;
+$$;
+
+DO $$
+BEGIN
+    -- 表示ポリシー: 公開ビューに生の点が現れないこと（docs/00 §3・変更禁止）
+    PERFORM assert_eq(
+        (SELECT count(*)::int
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name IN ('v_post_display', 'v_post_recognition', 'v_spot_titles',
+                               'v_post_location_public', 'v_spot_public',
+                               'v_user_personal_best')
+            AND (column_name LIKE '%total_score%'
+              OR column_name LIKE '%elo%'
+              OR column_name LIKE '%trust_score%')),
+        0, '公開ビューに生の合計点・Elo・trust_score が現れない');
+
+    -- 内部専用ビューは点を持っている（分離が意味を持っていることの確認）
+    PERFORM assert_true(
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'v_user_personal_best_internal'
+                   AND column_name = 'best_total_score'),
+        '内部ビューの方は点を持つ（_internal との取り違えを検出できる）');
+END;
+$$;
+
+
 \echo ''
 \echo 'ALL SMOKE TESTS PASSED'
 ROLLBACK;

@@ -561,14 +561,21 @@ CREATE TABLE post_trust_scores (
      希少性②の母数・`new_scenery` 判定・公開ビューの件数に残っていた
    - 数え直しを `recount_spot_stats()` に一本化し、`hidden` への出入りで
      トリガが呼ぶようにした。Python 側（`core/spots.py`）も同じ関数を呼ぶ
-4. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
+4. ~~**`0015` が `v_post_display` の列を落としていた**~~
+   **✅ 完了（`0017_restore_post_display_columns.sql`）**
+   - 2 でビューを作り直したとき `0004` の定義を土台にしてしまい、`0009` で足した
+     `facet_level` / `facet_label` / `spot_identity_id` / `spot_slug` と、
+     `spot_name` の `COALESCE(canonical_name, display_name)` フォールバックが消えていた
+   - `DROP + CREATE` は `CREATE OR REPLACE` と違って列が減っても弾かれない。
+     smoke_test §31 に「公開ビューが持つべき列」を固定して再発を検出できるようにした
+5. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
    テストだけ書いておく（実装がテストを追う形にする）
-5. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
-6. **SEC-API-02 のレート制限**（T-19 内）
-7. **SEC-VOTE-01 のペアトークン**（T-19 内）
-8. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
+6. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
+7. **SEC-API-02 のレート制限**（T-19 内）
+8. **SEC-VOTE-01 のペアトークン**（T-19 内）
+9. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
    残るのは `post_integrity_checks` の生値を `calc_trust_score()` の入力 jsonb に
    組み立てる部分と、`device_attestation` の有効化（T-20 のクライアント実装後）
-9. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
+10. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
 
 各PRは対応する SEC-ID を本文に記載し、受け入れ条件のテストを含めること。
