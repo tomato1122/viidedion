@@ -68,7 +68,7 @@ M-7 は M-6 の修正が呼び込んだもので、**同じ監査を2周した�
 |---|---|---|
 | M-1 | `votes.weight` の CHECK が SEC-VOTE-02（作成24時間未満の票を weight 0 で記録するシャドウバン方式）と衝突。`weight > 0` を要求していて INSERT できなかった | `weight >= 0` に緩和。**あわせて `apply_vote` が weight 0 を `vote_count` に数えないよう修正** —— `vote_count` は縮約の confidence に効くので、数えるとシャドウバン票でも③の確定値が動いていた |
 | M-6 | SEC-TRUST-02 の保留帯（`trust_score < 0.40`）は「非公開 + レビューキュー行き」だが、`band='held'` を保存できるだけで非公開にする仕組みが無かった | トリガで `posts.status = 'hidden'`（既存の非公開表現）に合流。公開ビュー4本が `status` を見るようにした。保留から出ても自動では戻さない（レビューの判断を上書きしないため） |
-| M-8 | `0015` が `v_post_display` を作り直したとき `0004` の定義を土台にしてしまい、`0009` で足した `facet_level` / `facet_label` / `spot_identity_id` / `spot_slug` と `spot_name` の `COALESCE(canonical_name, display_name)` フォールバックが消えていた（2026-08-23、`0017`）。**別セッションのレビューで指摘され、実際にマイグレーションを適用して確認した** | 0009 の定義に 0015 の `status` 絞り込みを足した形で復旧。`DROP + CREATE` は `CREATE OR REPLACE` と違って列が減っても弾かれないので、smoke_test §31 に「公開ビューが持つべき列」を固定した |
+| M-8 | `0015` が `v_post_display` を作り直したとき `0005` の定義を土台にしてしまい、`0009` で足した `facet_level` / `facet_label` / `spot_identity_id` / `spot_slug` と `spot_name` の `COALESCE(canonical_name, display_name)` フォールバックが消えていた（2026-08-23、`0017`）。**別セッションのレビューで指摘され、実際にマイグレーションを適用して確認した** | 0009 の定義に 0015 の `status` 絞り込みを足した形で復旧。`DROP + CREATE` は `CREATE OR REPLACE` と違って列が減っても弾かれないので、smoke_test §31 に「公開ビューが持つべき列」を固定した |
 | M-7 | M-6 で `hidden` が日常的な状態になった結果、`spots.post_count` / `distinct_user_count` が `posts.status` を見ていないことが表面化。非公開の投稿が**希少性②の母数・`new_scenery` 判定・公開ビューの件数**に残っていた（2026-08-23、`0016`） | 数え直しを `recount_spot_stats()` に一本化し、`hidden` への出入りでトリガが呼ぶようにした。**放置すると「他人のスポットに投稿を流し込んで自分が保留帯に落ちても、被害だけがスポットに残る」**ので、非公開化が抑止にならなかった |
 
 ---
