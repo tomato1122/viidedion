@@ -1470,6 +1470,373 @@ END;
 $$;
 
 
+-- ===========================================================================
+\echo '== 26. M-1 シャドウバン票（weight 0）は記録されるが効かない =='
+-- ===========================================================================
+-- SEC-VOTE-02: 作成24時間未満のアカウントの票は「受け付けるが効かせない」。
+-- 拒否すると攻撃者に閾値が伝わるため（docs/04 §7）。
+DO $$
+DECLARE
+    v_author uuid := (SELECT id FROM users WHERE handle = 'user1');
+    v_new    uuid := (SELECT id FROM users WHERE handle = 'user2');
+    v_a uuid; v_b uuid;
+    v_elo_before numeric; v_n_before integer;
+BEGIN
+    INSERT INTO posts (author_id, status, captured_at) VALUES (v_author, 'published', now())
+    RETURNING id INTO v_a;
+    INSERT INTO posts (author_id, status, captured_at) VALUES (v_author, 'published', now())
+    RETURNING id INTO v_b;
+    INSERT INTO post_community_scores (post_id, finalize_at) VALUES (v_a, now() + interval '24 hours');
+    INSERT INTO post_community_scores (post_id, finalize_at) VALUES (v_b, now() + interval '24 hours');
+
+    SELECT elo_rating, vote_count INTO v_elo_before, v_n_before
+      FROM post_community_scores WHERE post_id = v_a;
+
+    -- weight 0 の票は制約に弾かれず記録される
+    PERFORM apply_vote(v_new, v_a, v_b, 0::real);
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM votes WHERE voter_id = v_new AND winner_post_id = v_a),
+        1, 'weight 0 の票も votes に記録される（拒否すると攻撃者に検知される）');
+
+    -- Elo は動かない
+    PERFORM assert_eq(
+        (SELECT elo_rating FROM post_community_scores WHERE post_id = v_a),
+        v_elo_before, 'weight 0 の票は Elo を動かさない');
+
+    -- vote_count も動かない。動かすと confidence が上がって③の確定値がずれる
+    PERFORM assert_eq(
+        (SELECT vote_count FROM post_community_scores WHERE post_id = v_a),
+        v_n_before, 'weight 0 の票は vote_count を増やさない（縮約の confidence を動かさないため）');
+    PERFORM assert_eq(
+        (SELECT vote_count FROM post_community_scores WHERE post_id = v_b),
+        v_n_before, '敗者側の vote_count も増やさない');
+
+    -- 同じペアの再投票は従来どおりユニーク制約で弾かれる（シャドウバンが露見しない）
+    DECLARE v_ok boolean := false;
+    BEGIN
+        BEGIN
+            PERFORM apply_vote(v_new, v_b, v_a, 0::real);
+        EXCEPTION WHEN unique_violation THEN
+            v_ok := true;
+        END;
+        PERFORM assert_true(v_ok, 'weight 0 でも同じペアへの再投票は拒否される（通常の票と区別が付かない）');
+    END;
+
+    -- 通常の票は従来どおり効く
+    PERFORM apply_vote((SELECT id FROM users WHERE handle = 'user3'), v_a, v_b, 1.0::real);
+    PERFORM assert_true(
+        (SELECT vote_count FROM post_community_scores WHERE post_id = v_a) = v_n_before + 1,
+        'weight 1 の票は従来どおり vote_count を増やす');
+    PERFORM assert_true(
+        (SELECT elo_rating FROM post_community_scores WHERE post_id = v_a) > v_elo_before,
+        'weight 1 の票は従来どおり Elo を動かす');
+
+    -- 負の weight は依然として拒否
+    DECLARE v_neg boolean := false;
+    BEGIN
+        BEGIN
+            INSERT INTO votes (voter_id, winner_post_id, loser_post_id, weight)
+            VALUES ((SELECT id FROM users WHERE handle = 'user4'), v_a, v_b, -1.0);
+        EXCEPTION WHEN check_violation THEN
+            v_neg := true;
+        END;
+        PERFORM assert_true(v_neg, '負の weight は拒否される');
+    END;
+END;
+$$;
+
+
+-- ===========================================================================
+\echo '== 27. M-6 保留帯（held）の投稿は公開経路から消える =='
+-- ===========================================================================
+-- SEC-TRUST-02: trust_score < 0.40 は「非公開 + レビューキュー行き」。
+DO $$
+DECLARE
+    v_grain    smallint := (SELECT v FROM t_grain WHERE k = 'grain');
+    v_author   uuid     := (SELECT id FROM users WHERE handle = 'user5');
+    v_truleset smallint := (SELECT id FROM trust_rulesets WHERE is_active);
+    v_period   bigint   := (SELECT id FROM ranking_periods ORDER BY id LIMIT 1);
+    v_spot     uuid     := (SELECT v FROM t_ids WHERE k = 'spot_a');
+    v_ident    uuid     := (SELECT v FROM t_ids WHERE k = 'identity_a');
+    v_post     uuid;
+BEGIN
+    INSERT INTO posts (author_id, status, captured_at, weather, timeslot, season, location_privacy)
+    VALUES (v_author, 'published', now(), 'clear', 'noon', 'summer', 'hidden')
+    RETURNING id INTO v_post;
+    INSERT INTO post_spot_assignment (post_id, grain_version_id, spot_id, h3_index, bearing_sector, bind_method)
+    VALUES (v_post, v_grain, v_spot, 617700169958293503, 1, 'poi');
+    INSERT INTO post_discovery_labels (period_id, grain_version_id, post_id, spot_id, spot_identity_id, kind)
+    VALUES (v_period, v_grain, v_post, v_spot, v_ident, 'new_scenery');
+
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_post_recognition WHERE post_id = v_post),
+        1, '前提: 公開中の投稿は v_post_recognition に1行返る');
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_post_location_public WHERE post_id = v_post),
+        1, '前提: 公開中の投稿は v_post_location_public に出る');
+
+    -- 保留帯の判定を書き込む
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_post, v_truleset, 0.20, '{}'::jsonb, 'held');
+
+    PERFORM assert_eq(
+        (SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '保留帯の判定が入ると投稿は非公開になる（SEC-TRUST-02）');
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_post_recognition WHERE post_id = v_post),
+        0, '非公開の投稿は v_post_recognition から消える');
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_post_location_public WHERE post_id = v_post),
+        0, '非公開の投稿は座標ビューからも消える（ランキング再生成を待たない）');
+
+    -- レビューキューは既存の部分索引で引ける
+    PERFORM assert_true(
+        EXISTS (SELECT 1 FROM post_trust_scores WHERE band <> 'normal' AND post_id = v_post),
+        'レビューキューは post_trust_scores の band で引ける');
+
+    -- 保留から出ても自動では公開に戻らない（レビューの判断を上書きしないため）
+    UPDATE post_trust_scores SET band = 'normal', trust_score = 0.80 WHERE post_id = v_post;
+    PERFORM assert_eq(
+        (SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '保留から出ても自動では公開に戻さない（復帰はレビューを通す）');
+END;
+$$;
+
+
+-- ===========================================================================
+\echo '== 28. M-6 非公開の投稿は称号・順位ビューにも出ない =='
+-- ===========================================================================
+DO $$
+DECLARE
+    v_ident uuid := (SELECT v FROM t_ids WHERE k = 'identity_a');
+    v_post  uuid;
+    v_before_titles int;
+    v_before_display int;
+BEGIN
+    SELECT post_id INTO v_post FROM v_spot_titles WHERE spot_identity_id = v_ident LIMIT 1;
+    IF v_post IS NULL THEN
+        RAISE NOTICE '  skip 称号ビューに対象が無いため省略';
+        RETURN;
+    END IF;
+
+    SELECT count(*) INTO v_before_titles  FROM v_spot_titles   WHERE post_id = v_post;
+    SELECT count(*) INTO v_before_display FROM v_post_display  WHERE post_id = v_post;
+    PERFORM assert_true(v_before_titles > 0, '前提: 称号ビューに出ている');
+
+    UPDATE posts SET status = 'hidden' WHERE id = v_post;
+
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_spot_titles WHERE post_id = v_post),
+        0, '非公開にすると称号ビューから消える');
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_post_display WHERE post_id = v_post),
+        0, '非公開にすると順位ビューから消える');
+
+    UPDATE posts SET status = 'published' WHERE id = v_post;
+    PERFORM assert_eq(
+        (SELECT count(*)::int FROM v_spot_titles WHERE post_id = v_post),
+        v_before_titles, '公開に戻せば称号も戻る');
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 29. 0016 非公開の投稿はスポットの統計から外れる
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 29. 0016 非公開の投稿はスポットの統計から外れる =='
+
+DO $$
+DECLARE
+    v_spot   uuid;
+    v_post   uuid;
+    v_before int;
+    v_users_before int;
+    v_after  int;
+    v_users_after  int;
+BEGIN
+    -- 公開中の投稿が紐付いているスポットを1つ取る
+    SELECT a.spot_id, a.post_id INTO v_spot, v_post
+      FROM post_spot_assignment a
+      JOIN posts p ON p.id = a.post_id
+     WHERE p.status = 'published'
+     LIMIT 1;
+
+    IF v_spot IS NULL THEN
+        RAISE NOTICE '  skip 公開中の紐付きが無いため省略';
+        RETURN;
+    END IF;
+
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count, distinct_user_count INTO v_before, v_users_before
+      FROM spots WHERE id = v_spot;
+    PERFORM assert_true(v_before > 0, '前提: 公開中の投稿が数えられている');
+
+    -- 非公開にすると、数え直しを明示的に呼ばなくてもカウンタが下がる
+    UPDATE posts SET status = 'hidden' WHERE id = v_post;
+    SELECT post_count, distinct_user_count INTO v_after, v_users_after
+      FROM spots WHERE id = v_spot;
+
+    PERFORM assert_eq(v_after, v_before - 1,
+        '非公開にすると post_count が減る（希少性②の母数に残さない）');
+    PERFORM assert_true(v_users_after <= v_users_before,
+        '非公開にすると distinct_user_count は増えない（訪問者の存在を漏らさない）');
+
+    -- 公開に戻せば元に戻る（レビューで復帰させた投稿が数え落とされない）
+    UPDATE posts SET status = 'published' WHERE id = v_post;
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before,
+        '公開に戻すと post_count も戻る');
+
+    -- 進行中の投稿は数え続ける（除くと解決フロー直後の数え直しが常に0になる）
+    UPDATE posts SET status = 'scored' WHERE id = v_post;
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before,
+        '公開前（scored）の投稿は母数に数える');
+
+    UPDATE posts SET status = 'published' WHERE id = v_post;
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 30. 0016 保留帯の判定から統計の訂正までが1回でつながる
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 30. 0016 保留帯の判定から統計の訂正までが1回でつながる =='
+
+DO $$
+DECLARE
+    v_spot   uuid;
+    v_post   uuid;
+    v_before int;
+    v_after  int;
+BEGIN
+    -- 公開ビューに出る（= active な粒度バージョンの）スポットを選ぶ。
+    -- v_spot_public は active の実体しか返さないため
+    SELECT a.spot_id, a.post_id INTO v_spot, v_post
+      FROM post_spot_assignment a
+      JOIN posts p ON p.id = a.post_id
+      JOIN v_spot_public v ON v.spot_id = a.spot_id
+     WHERE p.status = 'published'
+     LIMIT 1;
+
+    IF v_spot IS NULL THEN
+        RAISE NOTICE '  skip 公開ビューに出る紐付きが無いため省略';
+        RETURN;
+    END IF;
+
+    PERFORM recount_spot_stats(v_spot);
+    SELECT post_count INTO v_before FROM spots WHERE id = v_spot;
+
+    -- trust の保留帯を書き込むだけで、非公開化（0015）と数え直し（0016）が
+    -- 連鎖する。ここが切れると「攻撃者の投稿だけ消えて被害が残る」に戻る
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_post,
+            (SELECT id FROM trust_rulesets WHERE is_active LIMIT 1),
+            0.10, '{}'::jsonb, 'held')
+    ON CONFLICT (post_id) DO UPDATE SET trust_score = 0.10, band = 'held';
+
+    SELECT post_count INTO v_after FROM spots WHERE id = v_spot;
+    PERFORM assert_eq(v_after, v_before - 1,
+        '保留帯の判定だけでスポットの母数から外れる（SEC-TRUST-02）');
+    PERFORM assert_eq(
+        (SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '前提: 保留帯の投稿は非公開になっている');
+
+    -- 公開ビューにも件数が漏れない
+    PERFORM assert_eq(
+        (SELECT post_count FROM v_spot_public
+          WHERE spot_id = v_spot),
+        v_before - 1,
+        '公開ビューの件数にも非公開の投稿を含めない');
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 31. 公開ビューが持つべき列（ビューを作り直したときの取りこぼし検出）
+--
+-- 0015 で v_post_display を作り直したとき、0009 で足した4列が消えた。
+-- DROP + CREATE は CREATE OR REPLACE と違って「列が減った」ことを弾かない。
+-- 列の集合をここに書いておき、作り直しのたびに突き合わせる。
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 31. 公開ビューが持つべき列 =='
+
+DO $$
+DECLARE
+    v_missing text;
+BEGIN
+    -- docs/04 §4「APIが読んでよいビューの一覧」に載せた6本を、
+    -- 画面が必要とする列とセットで固定する
+    FOR v_missing IN
+        SELECT x.view_name || '.' || x.col
+          FROM (VALUES
+            -- v_post_display: 順位・部門・スポットへの導線
+            ('v_post_display', 'post_id'), ('v_post_display', 'spot_name'),
+            ('v_post_display', 'visible_rank'), ('v_post_display', 'visible_top_percentile'),
+            ('v_post_display', 'facet_post_count'), ('v_post_display', 'is_facet_top'),
+            ('v_post_display', 'facet_level'), ('v_post_display', 'facet_label'),
+            ('v_post_display', 'spot_identity_id'), ('v_post_display', 'spot_slug'),
+            -- v_post_recognition: 順位と発見表現の UNION（画面はこれを見る）
+            ('v_post_recognition', 'post_id'), ('v_post_recognition', 'recognition'),
+            ('v_post_recognition', 'spot_slug'), ('v_post_recognition', 'facet_level'),
+            ('v_post_recognition', 'discovery_kind'), ('v_post_recognition', 'discovery_detail'),
+            -- v_post_location_public: 劣化済み座標を返してよい唯一の経路
+            ('v_post_location_public', 'display_location'),
+            ('v_post_location_public', 'display_spot_name'),
+            ('v_post_location_public', 'spot_slug'),
+            -- v_spot_titles: 称号
+            ('v_spot_titles', 'spot_identity_id'), ('v_spot_titles', 'slug'),
+            ('v_spot_titles', 'spot_name'), ('v_spot_titles', 'rank'),
+            -- v_spot_public: スポット詳細
+            ('v_spot_public', 'slug'), ('v_spot_public', 'display_name'),
+            ('v_spot_public', 'attribution_text'), ('v_spot_public', 'post_count'),
+            -- v_user_personal_best: 過去ベスト（点を持たない版）
+            ('v_user_personal_best', 'author_id'), ('v_user_personal_best', 'best_post_id'),
+            ('v_user_personal_best', 'achieved_at')
+          ) AS x(view_name, col)
+         WHERE NOT EXISTS (
+            SELECT 1 FROM information_schema.columns c
+             WHERE c.table_schema = 'public'
+               AND c.table_name   = x.view_name
+               AND c.column_name  = x.col
+         )
+    LOOP
+        RAISE EXCEPTION '公開ビューの列が欠けている: %', v_missing;
+    END LOOP;
+
+    PERFORM assert_true(true, '公開ビューが画面に必要な列を持っている');
+END;
+$$;
+
+DO $$
+BEGIN
+    -- 表示ポリシー: 公開ビューに生の点が現れないこと（docs/00 §3・変更禁止）
+    PERFORM assert_eq(
+        (SELECT count(*)::int
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name IN ('v_post_display', 'v_post_recognition', 'v_spot_titles',
+                               'v_post_location_public', 'v_spot_public',
+                               'v_user_personal_best')
+            AND (column_name LIKE '%total_score%'
+              OR column_name LIKE '%elo%'
+              OR column_name LIKE '%trust_score%')),
+        0, '公開ビューに生の合計点・Elo・trust_score が現れない');
+
+    -- 内部専用ビューは点を持っている（分離が意味を持っていることの確認）
+    PERFORM assert_true(
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'v_user_personal_best_internal'
+                   AND column_name = 'best_total_score'),
+        '内部ビューの方は点を持つ（_internal との取り違えを検出できる）');
+END;
+$$;
+
+
 \echo ''
 \echo 'ALL SMOKE TESTS PASSED'
 ROLLBACK;

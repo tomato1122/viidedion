@@ -218,7 +218,6 @@ noon   : それ以外
 - `weather IS NOT NULL`（天候不明では出さない）
 - EXIF撮影時刻と投稿位置の整合チェック（引継ぎ書§5）を通過している
 - 同一ユーザーが同一スポットで直近24時間以内に「初」を取っていない
-
 - `trust_score` が通常帯である（docs/04 §6 SEC-TRUST-02。`0011` で追加）
 
 最後から2番目の条件は、1人が同じ峠で方位を変えて8連投すると8回「初」が出る、という一番踏まれやすい抜け道を塞ぐもの。
@@ -318,7 +317,7 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `spot_alias` | 旧URL・旧名・旧外部ID。§8 | なし |
 | `spot_lineage` | 分割・統合の履歴。§8 | — |
 | `spot_source` | 出自とライセンス条件（T-05 の置き場） | なし |
-| `spots` | スポット実体（kind, centroid, h3_index, display_name） | **あり** |
+| `spots` | スポット実体（kind, centroid, h3_index, display_name, post_count） | **あり** |
 | `ranking_facet_levels` | ランキングの粗さの階段の定義。§9 | なし |
 | `grain_recalc_runs` | 再計算のフェーズとカーソル。§4.3 | **あり** |
 | `post_discovery_labels` | 順位が付かなかった投稿の発見表現。§9 | **あり** |
@@ -333,6 +332,23 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `poi_reference` | 自前に取り込んだ景観POI（OSM抽出）。§10 | なし（再計算で再利用） |
 | `poi_extract_versions` | POI抽出のスナップショット。§10.3 | — |
 | `spot_poi_cache` | 外部POI応答のキャッシュ。**MVPでは未使用**（ADR-001）。保持上限180日を CHECK 制約で強制 | なし |
+
+### `spots` のカウンタが数える母数
+
+`post_count` / `distinct_user_count` は紐付け（`post_spot_assignment`）を**数え直して**作る。
+加算しないのは、同じ投稿を再解決しても二重に数えないため（§4.3 の冪等性）と、
+DBSCAN昇格（§1.3）が投稿を別スポットへ張り替えても整合するため。
+
+**非公開（`posts.status='hidden'`）の投稿は数えない**（`0016`）。この値は
+希少性②の対数逓減の母数（`calc_rarity_score` の `p_spot_post_count`）と
+§9.4 の `new_scenery` 判定に入るので、非公開にした投稿が残っていると
+**他人のスポットに投稿を流し込むだけで、そのスポット全員の希少性を下げられる**。
+
+一方 **進行中の投稿（`pending` 〜 `scored`）は数える**。これらは公開に向かう途中で、
+除くと解決フローが紐付けた直後の数え直しが常に0件になり、公開のたびに値が飛ぶ。
+
+数え直しの本体は `recount_spot_stats()` の1本だけ。`hidden` への出入りでトリガが呼ぶので、
+再計算ジョブを待たずにカウンタが合う。
 
 ### なぜ H3インデックスをアプリ側で計算するか
 
@@ -503,7 +519,8 @@ URLと称号が切れる。`post_spot_assignment` を引けば厳密に決まる
 
 - `ranking_entries` に `UNIQUE (period_id, grain_version_id, post_id)` —— 1投稿に順位は1つだけ
 - `post_discovery_labels` の主キーが同じ3列 —— 発見表現も1つだけ
-- `v_post_recognition` が両者を UNION —— **APIはこのビューだけを見る。投稿1件につき必ず1行返る**
+- `v_post_recognition` が両者を UNION —— **APIはこのビューだけを見る。公開中の投稿1件につき
+  必ず1行返る**。非公開（`posts.status='hidden'`）の投稿は0行になる（`0015`。docs/04 SEC-TRUST-02）
 
 `ranking_entries` に `facet_level` を足したのは、level 2 で軸を落として `weather` が NULL になった行と、天候が本当に不明だった level 1 の行が同じキーに潰れるのを防ぐため。
 

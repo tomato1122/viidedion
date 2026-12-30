@@ -84,7 +84,8 @@ P-01 を選んだ結果、有名スポットは希少性②がほぼ0、無名�
 ### 順位を出すか発見表現にするかは一意に決まる
 
 ランキングが成立しなかった投稿は「順位なし」で放置せず、必ず `post_discovery_labels` に落とす。
-API は `v_post_recognition`（両者の UNION）だけを見る。投稿1件につき必ず1行返る。
+API は `v_post_recognition`（両者の UNION）だけを見る。**公開中の**投稿1件につき必ず1行返る。
+非公開（`posts.status='hidden'`。転載検出と trust の保留帯）の投稿は0行になる（`0015`）。
 
 段を下げるとき、**上の段で既に順位が付いた投稿を母数に数えない**（docs/01 §9.3）。
 数えると `facet_post_count` が嘘になる。
@@ -106,7 +107,8 @@ API は `v_post_recognition`（両者の UNION）だけを見る。投稿1件に
 
 - **生の合計点は非公開。** `v_post_total_score` と `v_user_personal_best_internal` は
   内部専用でAPIから返さない
-- **公開してよいのは `v_post_display` だけ**（相対指標のみ）
+- **APIが読んでよいビューの一覧は `docs/04 §4`（SEC-API-03）にある。画面を書く前に必ず引く**
+- 自分の過去ベストは `v_user_personal_best`（点を持たない）。`_internal` の方と取り違えない
 - **減点・下位順位は一切表示しない。** 上位50%に入らなければ順位は `NULL`
 - 他人との比較より「自分の過去ベスト更新」を主軸に置く逃げ道を用意する
 
@@ -134,7 +136,7 @@ API は `v_post_recognition`（両者の UNION）だけを見る。投稿1件に
 
 ```
 docs/          設計ドキュメント（日本語）
-db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0014、連番・追記のみ）
+db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0017、連番・追記のみ）
 db/tests/      スキーマと関数のスモークテスト
 scoring/       ファセット導出規則（標準ライブラリのみ）
 core/          デプロイ単位が共有するドメイン層（h3-py + psycopg）
@@ -222,6 +224,8 @@ PostgreSQL のテストには **PostGIS 拡張が使えるサーバー**が必�
 | デプロイ単位を足した | `docs/02 §9` / このファイルの「リポジトリ構成」 |
 | タスクの状態が変わった | **`docs/03` と Notion の両方**（片方だけ更新しない） |
 | 配点・閾値を変えた | `scoring_rulesets` / `ranking_facet_levels`（テーブル。コードに定数で埋めない） |
+| ビューを足した・変えた | `docs/04 §4` の「APIが読んでよいビューの一覧」。**載せ忘れたビューは公開してよいか誰にも分からない** |
+| 投稿の可視性（`posts.status`）に関わる変更をした | 公開ビュー全部 / `spots.post_count` の母数（`recount_spot_stats`）/ 希少性②の `p_spot_post_count` |
 
 ### 2つの原則
 
