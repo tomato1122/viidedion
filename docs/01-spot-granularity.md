@@ -321,6 +321,7 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `ranking_facet_levels` | ランキングの粗さの階段の定義。§9 | なし |
 | `grain_recalc_runs` | 再計算のフェーズとカーソル。§4.3 | **あり** |
 | `post_discovery_labels` | 順位が付かなかった投稿の発見表現。§9 | **あり** |
+| `ranking_rebuild_queue` | 可視性が変わって再生成し直すべき (期間 × 粒度バージョン)。§9.5 | **あり** |
 | `post_spot_assignment` | 投稿↔スポット + ファセットキー | **あり（I-2）** |
 | `spot_facet_stats` | ファセット別の累計・初回投稿 | **あり** |
 | `post_ai_scores` | ①（model_bundle_version 別） | なし |
@@ -521,6 +522,17 @@ URLと称号が切れる。`post_spot_assignment` を引けば厳密に決まる
 - `post_discovery_labels` の主キーが同じ3列 —— 発見表現も1つだけ
 - `v_post_recognition` が両者を UNION —— **APIはこのビューだけを見る。公開中の投稿1件につき
   必ず1行返る**。非公開（`posts.status='hidden'`）の投稿は0行になる（`0015`。docs/04 SEC-TRUST-02）
+
+**復帰した投稿が0行のまま残らないようにする（`0018`）。** `rebuild_ranking_entries` は
+期間ごとに `ranking_entries` と `post_discovery_labels` を DELETE してから入れ直し、
+どちらの母数も `status='published'` で絞る。**投稿が `hidden` の間に再生成が走ると
+両方から消え、レビューで公開に戻しても次の再生成まで行が無い。** `0015` が `hidden` を
+日常的な状態にし、かつ復帰を手動にしたことで、週次再生成の合間に常時起こりうるようになった。
+
+可視性が変わった期間を `ranking_rebuild_queue` に積み、ジョブが掃く。
+同期で `rebuild_ranking_entries` を呼ぶと期間まるごとの再生成になるため。
+**キューに残っている間は不変条件が破れたまま**なので、滞留は `v_recognition_debt`
+（内部専用）で監視する —— 黙って壊れたままにしないことがこの設計の条件
 
 `ranking_entries` に `facet_level` を足したのは、level 2 で軸を落として `weather` が NULL になった行と、天候が本当に不明だった level 1 の行が同じキーに潰れるのを防ぐため。
 
