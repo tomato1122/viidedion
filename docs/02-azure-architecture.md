@@ -236,10 +236,17 @@ FROM due WHERE s.post_id = due.post_id;
 24時間待つのは**確定**だけで、Eloレーティング自体は投票が入るたびに即座に更新する。そうしないと、24時間後に数千票を一括処理する山ができる。
 
 ```
-投票受信 → votes に INSERT
+投票受信 → votes に INSERT（weight が 0 の票も行は残す。投票者に気づかせないため）
+        → weight が 0 ならここで終わり。Elo も vote_count も動かさない
+          （SEC-VOTE-02 のシャドウバン。docs/04 §7。実装は apply_vote / 0015）
         → 両者の elo_rating を更新（K値は vote_count で逓減）
         → vote_count++
 ```
+
+**`vote_count` を増やさないことが要点。** ベイズ縮約は
+`confidence = vote_count / (vote_count + shrink_m)` なので、`elo` を動かさずに `n` だけ
+増やすと `confidence` が上がり、スコアが中央値から `expected` 側へ動いてしまう。
+`elo_rating` を据え置くだけでは不十分（`0015` で塞いだ穴）。
 
 票数が少ない投稿は推定が不安定なので、確定時にベイズ縮約をかける（`calc_community_score` 内）。引継ぎ書§2③の「票数が少ない写真も適正な位置に収束する」は、Eloだけでなくこの縮約とセットで達成される。
 
@@ -257,9 +264,22 @@ SELECT cron.schedule('weekly-reset', '0 15 * * 0', $$ SELECT open_next_ranking_p
 
 ## 5. 不正対策の配置（引継ぎ書§5）
 
-後付けが困難という指摘の通り、**ingest（§1.2）の中でパイプラインの一部として実行する**。判定結果は `post_integrity_checks` に残し、投稿は落とさず**フラグを立ててスコアだけ抑制する**（誤検知でユーザーを失うほうが損失が大きい）。
+後付けが困難という指摘の通り、**ingest（§1.2）の中でパイプラインの一部として実行する**。判定結果は `post_integrity_checks` に残す。
 
-| チェック | 手段 | 検知時の扱い |
+> **個別チェックの合成と帯域の扱いは `docs/04 §6`（SEC-TRUST-01〜03）が正。**
+> 下の表は B-05 以前の旧設計で、チェックごとに扱いを決めていた頃のもの。
+> 現行は9シグナルから `calc_trust_score()` で `trust_score` を出し、**帯域**で扱いを決める:
+>
+> | trust_score | 扱い |
+> |---|---|
+> | ≥ 0.70 | 通常 |
+> | 0.40 – 0.69 | 抑制（「初」無効・希少性②×0.5）。**ユーザーに通知しない** |
+> | < 0.40 | **保留 = `posts.status='hidden'`（非公開）** + レビューキュー |
+>
+> つまり**「投稿は落とさず」は現行設計では誤り**。保留帯は日常的に非公開になる（`0015`）。
+> 復帰は `release_post_from_hold()` を通す（`0018`。docs/04 SEC-TRUST-02）。
+
+| チェック（旧設計・参考） | 手段 | 検知時の扱い |
 |---|---|---|
 | 位置偽装 | EXIF `GPSLatitude/Longitude` と投稿位置の距離 > 500m | 「初」ボーナス無効、②を50%減 |
 | 時刻偽装 | EXIF `DateTimeOriginal` と投稿時刻の乖離 > 7日 | 同上 |
@@ -330,6 +350,8 @@ MVPの構成目標は **固定費をPostgreSQLと採点ワーカーの2つだけ
 | ②希少性の一括計算 | `jobs/` | `recompute_rarity_for_grain`（SQL） | ✅ 実装済み（T-21） |
 | 粒度再計算ジョブ | `jobs/` | `core/recalc.py` | ✅ 実装済み（T-21） |
 | ランキング再生成 | pg_cron | `rebuild_ranking_entries`（SQL） | ✅ 実装済み |
+| モデレーション（保留帯の非公開化） | — | `post_trust_held_hides_trg` / `release_post_from_hold` / `recount_spot_stats`（SQL） | **トリガは実装済み（`0015`〜`0018`）。レビューUIは未着手（T-34）** |
+| 再生成キューの掃き出し | pg_cron | `ranking_rebuild_queue`（テーブルのみ） | **キューに積む側だけ実装済み（`0018`）。掃くジョブは未着手** —— 掃かれるまで docs/01 §9.5 の不変条件は破れたまま |
 
 **APIが読んでよいビューの一覧は `docs/04 §4`（SEC-API-03）にある。** `api/` を書き始める前に
 必ず引くこと。公開ビューと内部ビューは名前が似ていて（`v_user_personal_best` と

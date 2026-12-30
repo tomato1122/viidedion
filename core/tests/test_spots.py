@@ -189,6 +189,40 @@ class SpotResolutionTest(unittest.TestCase):
         self.assertEqual(source, "osm", "出自が OSM として残る（ODbL のシェアアライク範囲の判別に要る）")
         self.assertEqual(external_id, "node/4242")
 
+    def test_POIスポットの重心に投稿の生座標を使わない(self):
+        """SEC-PRIV-02。重心は spot_identity.representative_point に入って
+        v_spot_public から読めるので、ここに撮影地点が入ると、公開前でも
+        プライバシーゾーン内でも生GPSが API から漏れる。"""
+        poi_lat, poi_lon = 35.3606, 138.7274
+        self._load_poi(poi_lat, poi_lon)
+
+        # POI から少し離れた地点で撮った投稿（吸着半径の内側）
+        shot_lat, shot_lon = _offset(poi_lat, poi_lon, 40, 90)
+        assignment = spots.bind_post(self.cur, self._new_post(shot_lat, shot_lon))
+
+        self.cur.execute(
+            """
+            SELECT ST_Y(s.centroid::geometry), ST_X(s.centroid::geometry),
+                   ST_Y(i.representative_point::geometry),
+                   ST_X(i.representative_point::geometry)
+              FROM spots s JOIN spot_identity i ON i.id = s.identity_id
+             WHERE s.id = %s
+            """,
+            (assignment.binding.spot_id,),
+        )
+        c_lat, c_lon, r_lat, r_lon = self.cur.fetchone()
+
+        self.assertAlmostEqual(c_lat, poi_lat, places=6, msg="重心は POI 自身の座標")
+        self.assertAlmostEqual(c_lon, poi_lon, places=6, msg="重心は POI 自身の座標")
+        self.assertAlmostEqual(
+            r_lat, poi_lat, places=6,
+            msg="representative_point に撮影地点が入らない（v_spot_public から読める列）",
+        )
+        self.assertNotAlmostEqual(
+            r_lat, shot_lat, places=6,
+            msg="撮影地点そのものが代表点になっていないこと（SEC-PRIV-02）",
+        )
+
     def test_同じPOIに2件投稿してもスポットは1つしかできない(self):
         lat, lon = 35.3606, 138.7274
         self._load_poi(lat, lon)

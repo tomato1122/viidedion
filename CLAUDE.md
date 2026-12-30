@@ -114,6 +114,21 @@ API は `v_post_recognition`（両者の UNION）だけを見る。**公開中�
 
 `ranking_entries` を直接APIから引くと `total_score` と下位順位が漏れる。必ずビュー経由。
 
+### 保留帯からの公開復帰は `release_post_from_hold()` だけを通す
+
+`posts.status` を `published` に上げる経路は、保留帯（`trust_score < 0.40`）の投稿を
+そのまま公開に戻せてしまう。公開ビューは `posts.status` しか見ないため、
+**`UPDATE posts SET status='published'` の一行で SEC-TRUST-02 が無効化される**（`0018` で修正）。
+
+- `posts` の `BEFORE UPDATE OF status` ガードが、保留帯かつ未レビューの公開を弾く
+- レビューの許可は `post_trust_scores.review_cleared_at` に残す。**ここが NULL のまま
+  公開に戻す経路を作らないこと**
+- `band` を同値で書き直してもレビュー復帰は巻き戻らない。**ただし通常帯を経て
+  保留帯に戻った場合は、新しい判定として許可が無効になる**
+
+取り込み（T-13）・API（T-19）で「最後に published に上げる」コードを書くときは、
+必ずこのガードの存在を前提にすること。
+
 ### 「初」ボーナスの抜け道を塞ぐ
 
 希少性の初回ボーナスは、以下を **すべて** 満たすときだけ発行する。緩めると即座に farming される。
@@ -136,7 +151,7 @@ API は `v_post_recognition`（両者の UNION）だけを見る。**公開中�
 
 ```
 docs/          設計ドキュメント（日本語）
-db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0017、連番・追記のみ）
+db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0018、連番・追記のみ）
 db/tests/      スキーマと関数のスモークテスト
 scoring/       ファセット導出規則（標準ライブラリのみ）
 core/          デプロイ単位が共有するドメイン層（h3-py + psycopg）
@@ -225,7 +240,9 @@ PostgreSQL のテストには **PostGIS 拡張が使えるサーバー**が必�
 | タスクの状態が変わった | **`docs/03` と Notion の両方**（片方だけ更新しない） |
 | 配点・閾値を変えた | `scoring_rulesets` / `ranking_facet_levels`（テーブル。コードに定数で埋めない） |
 | ビューを足した・変えた | `docs/04 §4` の「APIが読んでよいビューの一覧」。**載せ忘れたビューは公開してよいか誰にも分からない** |
-| 投稿の可視性（`posts.status`）に関わる変更をした | 公開ビュー全部 / `spots.post_count` の母数（`recount_spot_stats`）/ 希少性②の `p_spot_post_count` |
+| 投稿の可視性（`posts.status`）に関わる変更をした | 公開ビュー全部 / `spots.post_count` の母数（`recount_spot_stats`）/ 希少性②の `p_spot_post_count` / `ranking_rebuild_queue` への登録 |
+| `votes` / `apply_vote` / `calc_community_score` を変えた | `docs/02 §4.3` の擬似コード**本体** / `docs/04 §7`（SEC-VOTE-02） |
+| スポットの重心の決め方を変えた | `docs/04` SEC-PRIV-02（**重心は `v_spot_public` から読める**）/ `docs/01 §1.2` |
 
 ### 2つの原則
 

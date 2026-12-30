@@ -231,6 +231,7 @@ commit されないまま 1時間経過した `posts.status='pending'` は行を
 | `v_post_integrity` | ❌ | 不正判定の結果。返すと攻撃者への正解フィードバックになる |
 | `v_user_trust_ewma` | ❌ | 信頼度。同上 |
 | `v_grain_health` / `v_recalc_progress` / `v_poi_license_compliance` / `v_user_privacy_zone_summary` | ❌ | 運用・監視用 |
+| `v_recognition_debt` | ❌ | 運用・監視用（`0018`）。再生成待ちで「順位も発見ラベルも無い公開投稿」の滞留数 |
 
 `v_user_personal_best` と `v_user_personal_best_internal` を分けてあるのは（`0012`）、
 表示ポリシーが「自分の過去ベスト更新を主軸に置く」と言う一方で
@@ -270,6 +271,21 @@ commit されないまま 1時間経過した `posts.status='pending'` は行を
 
 **ランダムジッター（座標に乱数を足す方式）は禁止。** 同一地点の複数投稿を平均すると
 元座標が復元できるため。グリッドスナップは決定的で、セル中心以上の精度に復元できない。
+
+**スポットの重心そのものが生座標になっていないこと（`0018`）。** `exact` の表示座標は
+「スポットの重心」だが、`find_scenic_poi` が POI の座標を返していなかったため、
+`core/spots.py` の `_match_poi()` は重心に渡せるものが**投稿の生 lat/lon しか無かった**。
+その重心は `spot_identity.representative_point` に入り、`v_spot_public` から読める。
+つまり **privacy zone の中で撮った投稿でも、公開前（`pending`）でも、生GPSがAPIから
+読めていた**（`v_post_location_public` を `0015` で塞いだ意味が相殺されていた）。
+
+`0018` で `find_scenic_poi` に `location` を足し、重心を **POI 自身の座標**にした。
+既存行も POI の座標へ是正済み（`0013` の「active では重心を動かさない」への意図的な例外。
+動かす理由が粒度の変更ではなく、格納値そのものが privacy の欠陥であるため）。
+`_cell()` の方は元から `h3util.center_of(cell)` でセル中心を渡していて安全だった。
+
+**受け入れ条件**: POI由来スポットの重心が、吸着した POI の座標と一致すること
+（smoke_test §32 / `core/tests` の「POIスポットの重心に投稿の生座標を使わない」）。
 
 ### SEC-PRIV-03（MUST）プライバシーゾーン（自宅保護）
 
@@ -384,6 +400,30 @@ trust_score ∈ [0.0, 1.0]。基準値 0.6 から各シグナルを加減算し 
 **保留から出ても自動では公開に戻さない。** 転載検出で `hidden` にした投稿を trust の再計算が
 勝手に公開してしまうため。復帰はレビューを通す。レビューキューは既存の部分索引
 （`post_trust_band_idx`）でそのまま引ける。
+
+**ただし `0015` の実装では、その「レビューを通す」が守られていなかった（`0018` で修正）。**
+非公開化の判定は `post_trust_scores.band` が持つのに公開ビューは `posts.status` しか見ないため、
+両者を結ぶものが何も無く、穴が2つ空いていた:
+
+- **`UPDATE posts SET status='published'` の一行で公開に戻る。** band は `held` のまま。
+  T-13（ingest）・T-19（API）が取り込みの最後に素直にこれを書くと、保留帯の投稿が
+  全部公開に戻る。**この MUST がコード一行で無効化される配置だった**
+- **`AFTER UPDATE OF band` は値が変わらなくても `band` が SET 句にあれば発火する。**
+  レビューで公開に戻した投稿を、次の trust 再計算が同値で書き直しただけで再び非公開にする。
+  「復帰はレビューを通す人の判断」という意図と実装が逆を向いていた
+
+根は同じで、**「レビューが公開を許可した」という状態がどこにも記録されていない**こと。
+`0018` は `post_trust_scores.review_cleared_at` を置いて両方を塞いだ:
+
+| 仕掛け | 効き方 |
+|---|---|
+| `post_trust_scores.review_cleared_at` | レビューが公開を許可した時刻。NULL なら未レビュー |
+| `posts` の `BEFORE UPDATE OF status` ガード | `published` に上げるとき、保留帯かつ未レビューなら例外。公開経路がいくつ増えても漏れない |
+| `hide_post_on_held_trust` を `BEFORE` + 遷移判定に変更 | 同値の書き直しでは何もしない。**本物の**保留帯への遷移のときだけ非公開にし、過去のレビュー許可を無効にする |
+| `release_post_from_hold(post_id)` | 保留帯からの復帰の**唯一の入口**。印を立ててから `status` を上げる順序をここだけが知っていればよい |
+
+**受け入れ条件**: smoke_test §33 の4点（素の UPDATE が弾かれる / `release_post_from_hold`
+なら戻る / band の同値書き直しで巻き戻らない / 本物の再遷移では再び非公開になる）。
 
 **非公開にした投稿はスポットの統計からも外す（`0016`）。** `spots.post_count` /
 `distinct_user_count` は紐付けを数え直して作るが、**`posts.status` で絞っていなかった**ため、
@@ -565,19 +605,31 @@ CREATE TABLE post_trust_scores (
      トリガが呼ぶようにした。Python 側（`core/spots.py`）も同じ関数を呼ぶ
 4. ~~**`0015` が `v_post_display` の列を落としていた**~~
    **✅ 完了（`0017_restore_post_display_columns.sql`）**
-   - 2 でビューを作り直したとき `0004` の定義を土台にしてしまい、`0009` で足した
+   - 2 でビューを作り直したとき `0005` の定義を土台にしてしまい、`0009` で足した
      `facet_level` / `facet_label` / `spot_identity_id` / `spot_slug` と、
      `spot_name` の `COALESCE(canonical_name, display_name)` フォールバックが消えていた
    - `DROP + CREATE` は `CREATE OR REPLACE` と違って列が減っても弾かれない。
      smoke_test §31 に「公開ビューが持つべき列」を固定して再発を検出できるようにした
-5. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
+5. ~~**塞いだ穴の隣に空いていた3件**~~
+   **✅ 完了（`0018_privacy_and_hold_integrity.sql`）**
+   - **SEC-PRIV-02**: POI由来スポットの重心が「最初に投稿した人の生GPS」だった。
+     `find_scenic_poi` が POI の座標を返しておらず、渡せるものが投稿座標しか
+     無かったため。`v_spot_public.representative_point` から読めていた
+   - **SEC-TRUST-02**: 保留帯の非公開化が `UPDATE posts SET status` 一行で巻き戻り、
+     `band` の同値書き直しでレビュー復帰も巻き戻っていた。`review_cleared_at` と
+     `posts` 側のガード、`release_post_from_hold()` で塞いだ
+   - **不変条件**: 非公開の間に再生成が走ると、復帰しても `v_post_recognition` が
+     0行のままだった。`ranking_rebuild_queue` に積み、`v_recognition_debt` で
+     滞留を見えるようにした（**キューが掃かれるまでは破れたまま**なので、
+     ジョブ側の実装が要る。T-19 と同時に入れること）
+6. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
    テストだけ書いておく（実装がテストを追う形にする）
-6. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
-7. **SEC-API-02 のレート制限**（T-19 内）
-8. **SEC-VOTE-01 のペアトークン**（T-19 内）
-9. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
+7. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
+8. **SEC-API-02 のレート制限**（T-19 内）
+9. **SEC-VOTE-01 のペアトークン**（T-19 内）
+10. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
    残るのは `post_integrity_checks` の生値を `calc_trust_score()` の入力 jsonb に
    組み立てる部分と、`device_attestation` の有効化（T-20 のクライアント実装後）
-10. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
+11. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
 
 各PRは対応する SEC-ID を本文に記載し、受け入れ条件のテストを含めること。

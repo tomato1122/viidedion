@@ -219,11 +219,18 @@ def _match_poi(
     extract_version_id: int | None, post_id: UUID | str | None,
 ) -> SpotBinding | None:
     """手順5。自前に取り込んだ景観POIに一致するか（ADR-001 で外部APIから置き換え）。"""
+    # 重心には POI 自身の座標を使う（`location`）。投稿の生 lat/lon を重心にすると、
+    # それが spot_identity.representative_point に入って v_spot_public から読めてしまう
+    # （SEC-PRIV-02。プライバシーゾーン内・未公開の投稿でも漏れる）。
+    # スポットの重心としても POI の座標の方が正しく、吸着判定が「最初の1件が
+    # どこで撮られたか」に左右されなくなる。`_cell()` がセル中心を渡すのと同じ理由。
+    #
     # 型を明示するのは、抽出バージョン未指定（NULL）のときに
     # PostgreSQL が関数のオーバーロードを決められなくなるため
     cur.execute(
         """
-        SELECT osm_type, osm_id, display_name
+        SELECT osm_type, osm_id, display_name,
+               ST_Y(location::geometry), ST_X(location::geometry)
           FROM find_scenic_poi(%s::double precision, %s::double precision,
                                %s::real, %s::smallint)
         """,
@@ -233,7 +240,7 @@ def _match_poi(
     if row is None:
         return None
 
-    osm_type, osm_id, display_name = row
+    osm_type, osm_id, display_name, poi_lat, poi_lon = row
     external_id = f"{osm_type}/{osm_id}"
 
     # 同じPOIのスポットが既にあれば作らない。
@@ -268,7 +275,8 @@ def _match_poi(
             %s::uuid, %s::spot_lineage_op
         )
         """,
-        (grain.id, cell, lon, lat, display_name, external_id, parent_identity, lineage_op),
+        (grain.id, cell, poi_lon, poi_lat, display_name, external_id,
+         parent_identity, lineage_op),
     )
     spot_id = cur.fetchone()[0]
 

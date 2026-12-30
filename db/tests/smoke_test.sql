@@ -1837,6 +1837,178 @@ END;
 $$;
 
 
+
+
+-- ---------------------------------------------------------------------------
+-- 32. 0018 POIスポットの重心に投稿の生座標を使わない（SEC-PRIV-02）
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 32. 0018 POIスポットの重心に投稿の生座標を使わない =='
+
+DO $$
+DECLARE
+    v_ver      smallint;
+    v_poi_lat  double precision;
+    v_poi_lon  double precision;
+    v_off      integer;
+BEGIN
+    INSERT INTO poi_extract_versions (source_code, extract_url, extract_date, is_active)
+    VALUES ('osm', 'https://example.invalid/privacy.osm.pbf', DATE '2026-08-02', false)
+    RETURNING id INTO v_ver;
+
+    INSERT INTO poi_reference (extract_version_id, osm_type, osm_id, name, name_ja,
+                               category, location)
+    VALUES (v_ver, 'node', 100003, 'Privacy Viewpoint', 'プライバシー展望台',
+            'viewpoint', ST_SetSRID(ST_MakePoint(139.5000, 35.5000), 4326)::geography);
+
+    -- 呼び出し側がスポットの重心に投稿の生座標を使わずに済むこと。
+    -- location を返していなかったため、core/spots.py は渡せるものが
+    -- 投稿の生 lat/lon しか無く、それが v_spot_public から読めていた。
+    SELECT ST_Y(location::geometry), ST_X(location::geometry)
+      INTO v_poi_lat, v_poi_lon
+      FROM find_scenic_poi(35.5004, 139.5004, 150, v_ver);
+
+    PERFORM assert_eq(v_poi_lat, 35.5000::double precision,
+        'find_scenic_poi が POI 自身の座標を返す（投稿の生座標を重心にしないため）');
+    PERFORM assert_eq(v_poi_lon, 139.5000::double precision,
+        'find_scenic_poi が返すのは POI の経度であって、検索した投稿の経度ではない');
+
+    -- POI由来スポットの重心が POI からずれていないこと。
+    -- ずれていれば「誰かの撮影地点」が入っているということ。
+    SELECT count(*) INTO v_off
+      FROM spots s
+      JOIN poi_reference r
+        ON r.osm_type || '/' || r.osm_id = s.poi_external_id
+       AND r.extract_version_id = (SELECT id FROM poi_extract_versions WHERE is_active)
+     WHERE s.kind = 'poi'
+       AND NOT ST_Equals(s.centroid::geometry, r.location::geometry);
+
+    PERFORM assert_eq(v_off, 0,
+        'POI由来スポットの重心に撮影地点が残っていない（SEC-PRIV-02）');
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 33. 0018 保留帯のまま公開に戻せない（SEC-TRUST-02）
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 33. 0018 保留帯のまま公開に戻せない =='
+
+DO $$
+DECLARE
+    v_user    uuid;
+    v_post    uuid;
+    v_rs      smallint := (SELECT id FROM trust_rulesets WHERE is_active LIMIT 1);
+    v_blocked boolean := false;
+BEGIN
+    INSERT INTO users (handle, display_name) VALUES ('hold_probe', '保留テスト')
+    RETURNING id INTO v_user;
+
+    INSERT INTO posts (author_id, status, captured_at, location, location_privacy)
+    VALUES (v_user, 'published', now(),
+            ST_SetSRID(ST_MakePoint(139.70, 35.60), 4326)::geography, 'coarse_500m')
+    RETURNING id INTO v_post;
+
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_post, v_rs, 0.10, '{}'::jsonb, 'held');
+
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '前提: 保留帯の判定で非公開になる');
+
+    -- (a) 素の UPDATE で公開に戻せないこと。
+    -- T-13/T-19 が取り込みの最後にこれを書いても SEC-TRUST-02 が崩れないようにする。
+    BEGIN
+        UPDATE posts SET status = 'published' WHERE id = v_post;
+    EXCEPTION WHEN others THEN
+        v_blocked := true;
+    END;
+    PERFORM assert_true(v_blocked,
+        '保留帯のまま status を published に戻す UPDATE は弾かれる（SEC-TRUST-02）');
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '弾かれた後も非公開のまま');
+
+    -- (b) レビューの判断を通せば戻る
+    PERFORM release_post_from_hold(v_post);
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_post), 'published'::post_status,
+        'release_post_from_hold なら公開に戻せる');
+    PERFORM assert_true(
+        (SELECT review_cleared_at IS NOT NULL FROM post_trust_scores WHERE post_id = v_post),
+        'レビューが公開を許可したことが記録される');
+
+    -- (c) trust 再計算が band を同値で書き直しても、レビューの判断を巻き戻さない。
+    -- AFTER UPDATE OF band は値が変わらなくても発火するため、0015 では戻っていた。
+    UPDATE post_trust_scores SET band = 'held', trust_score = 0.09 WHERE post_id = v_post;
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_post), 'published'::post_status,
+        'band の同値の書き直しでレビュー復帰が巻き戻らない');
+
+    -- (d) 本物の再遷移なら、レビュー許可は無効になってまた非公開になる
+    UPDATE post_trust_scores SET band = 'normal', trust_score = 0.80 WHERE post_id = v_post;
+    UPDATE post_trust_scores SET band = 'held',   trust_score = 0.05 WHERE post_id = v_post;
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_post), 'hidden'::post_status,
+        '通常帯を経て保留帯に戻れば、新しい判定として再び非公開になる');
+    PERFORM assert_true(
+        (SELECT review_cleared_at IS NULL FROM post_trust_scores WHERE post_id = v_post),
+        '保留帯への本物の再遷移では過去のレビュー許可が無効になる');
+END;
+$$;
+
+
+-- ---------------------------------------------------------------------------
+-- 34. 0018 復帰した投稿が認定ビューから消えたままにならない
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 34. 0018 可視性が変わった期間は再生成キューに積まれる =='
+
+DO $$
+DECLARE
+    v_user   uuid;
+    v_post   uuid;
+    v_rs     smallint := (SELECT id FROM trust_rulesets WHERE is_active LIMIT 1);
+    v_period integer;
+    -- t_grain ではなく「いま active なバージョン」を見る。
+    -- Blue-Green の節で active が差し替わっているため。
+    v_grain  smallint := (SELECT id FROM spot_grain_versions WHERE status = 'active');
+BEGIN
+    INSERT INTO ranking_periods (kind, starts_at, ends_at)
+    VALUES ('weekly', now() - interval '1 day', now() + interval '6 days')
+    RETURNING id INTO v_period;
+
+    INSERT INTO users (handle, display_name) VALUES ('queue_probe', 'キューテスト')
+    RETURNING id INTO v_user;
+
+    INSERT INTO posts (author_id, status, captured_at, location, location_privacy)
+    VALUES (v_user, 'published', now(),
+            ST_SetSRID(ST_MakePoint(139.71, 35.61), 4326)::geography, 'coarse_500m')
+    RETURNING id INTO v_post;
+
+    -- 非公開化で積まれる（順位・発見ラベルの母数が減るため）
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_post, v_rs, 0.10, '{}'::jsonb, 'held');
+
+    PERFORM assert_eq(
+        (SELECT reason FROM ranking_rebuild_queue
+          WHERE period_id = v_period AND grain_version_id = v_grain),
+        'post_hidden', '非公開化で、その期間が再生成キューに積まれる');
+
+    -- 復帰でも積まれる。ここを積まないと、非公開の間に再生成が走った投稿が
+    -- 公開に戻っても v_post_recognition に行が無いまま残る（docs/01 §9.5 の不変条件）。
+    DELETE FROM ranking_rebuild_queue WHERE period_id = v_period;
+    PERFORM release_post_from_hold(v_post);
+
+    PERFORM assert_eq(
+        (SELECT reason FROM ranking_rebuild_queue
+          WHERE period_id = v_period AND grain_version_id = v_grain),
+        'post_restored', '公開への復帰でも、その期間が再生成キューに積まれる');
+
+    -- 滞留は内部ビューで見える（黙って不変条件が破れたままにしない）
+    PERFORM assert_true(
+        EXISTS (SELECT 1 FROM v_recognition_debt WHERE period_id = v_period),
+        '再生成待ちの滞留が v_recognition_debt から見える');
+END;
+$$;
+
+
 \echo ''
 \echo 'ALL SMOKE TESTS PASSED'
 ROLLBACK;
