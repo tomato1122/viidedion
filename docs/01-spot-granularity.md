@@ -251,7 +251,10 @@ draft ──► shadow ──► active ──► deprecated ──► (archived
    - スポット総数、`kind` 別内訳
    - 1スポットあたり投稿数の分布（p50 / p90 / max）
    - **「初」ボーナス発行数の総和**（これが跳ね上がる粒度は細かすぎる）
-   - 投稿数5件以上ファセット数（＝実際に配信される椅子の数）
+   - 投稿数5件以上ファセット数（＝実際に配信される椅子の数。`v_grain_health.servable_facet_count`）
+     —— **非公開（`hidden`）は母数から外す**（`0019`）。外さないと、実際に配信される椅子は
+     `rebuild_ranking_entries` が `published` から数えた facet なので**この指標だけが上振れし、
+     粒度の採否判断がずれる**
 5. 問題なければトランザクション内で `active` → `deprecated`、`shadow` → `active`
 6. 旧バージョンの行は残す。ロールバックはポインタを戻すだけ
 
@@ -323,7 +326,7 @@ DDL全文は [`db/migrations/`](../db/migrations/)。ここでは意図だけ記
 | `post_discovery_labels` | 順位が付かなかった投稿の発見表現。§9 | **あり** |
 | `ranking_rebuild_queue` | 可視性が変わって再生成し直すべき (期間 × 粒度バージョン)。§9.5 | **あり** |
 | `post_spot_assignment` | 投稿↔スポット + ファセットキー | **あり（I-2）** |
-| `spot_facet_stats` | ファセット別の累計・初回投稿 | **あり** |
+| `spot_facet_stats` | ファセット別の累計・初回投稿。**非公開は件数からも「初」の座からも外れる**（§1 末尾 / `0019`） | **あり** |
 | `post_ai_scores` | ①（model_bundle_version 別） | なし |
 | `post_rarity_scores` | ②（breakdown を jsonb で保持し説明可能に） | **あり（I-3）** |
 | `post_community_scores` | ③（Elo + 確定時刻） | なし |
