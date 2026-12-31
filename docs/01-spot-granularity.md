@@ -351,6 +351,32 @@ DBSCAN昇格（§1.3）が投稿を別スポットへ張り替えても整合す
 数え直しの本体は `recount_spot_stats()` の1本だけ。`hidden` への出入りでトリガが呼ぶので、
 再計算ジョブを待たずにカウンタが合う。
 
+### `spot_facet_stats` の「初」の座も可視性に追従する
+
+`0016` は `spots` 側しか直しておらず、**隣の `spot_facet_stats` は `posts.status` を
+一切見ていなかった**（`0019` で補完）。`record_facet_post` は
+
+```sql
+first_post_id = COALESCE(s.first_post_id, EXCLUDED.first_post_id)
+```
+
+なので、**一度埋まった座は空かない**（`ON DELETE SET NULL` はあるが、非公開は削除ではない）。
+攻撃者が1つのスポットの多数のファセット組み合わせで先に「初」を取り、その後 trust が落ちて
+全投稿が `hidden` になると、**見えない投稿が椅子を永久に占有し、そのファセットの
+`first_in_facet`（§9.2）は以後誰にも出ない。** 「1位の椅子を大量に用意する」「後発でも
+発見者になれる」を直接潰す形の嫌がらせになる。
+
+| 関数 | 効き方 |
+|---|---|
+| `release_facet_first(post_id)` | 非公開になった投稿が押さえている座を **NULL に戻す**。上の `COALESCE` に乗るので**次の適格な投稿が自動で座を取る** |
+| `reclaim_facet_first(post_id)` | レビューで復帰したら、**空いているときだけ**座を返す。誤検知で「初」を永久に失わないため。座は1つしかないので、既に他の人が取っていたら奪い返さない |
+| `recount_facet_stats_for_post(post_id)` | ファセットの件数も `spots` と同じ規則で数え直す（進行中は数え、`hidden` だけ外す）。§4.2 手順4 の `servable_facet_count` が上振れしないようにするため |
+
+適格だった事実は `post_rarity_scores.breakdown` の `first_combination` が持つ。
+`is_first_bonus_eligible()` を呼び直さないのは、**§3.3 の24時間ルールが
+`spot_facet_stats.first_post_id` を読むため循環する**のと、trust 帯がまだ `held` のままでも
+**レビューが明示的に公開を許可している**ため。
+
 ### なぜ H3インデックスをアプリ側で計算するか
 
 Azure Database for PostgreSQL フレキシブルサーバーの対応拡張機能一覧に **`h3-pg` は含まれていない**（PostGIS 3.6.1、pg_cron、pg_partman 等は利用可）。したがって:

@@ -443,6 +443,33 @@ trust_score ∈ [0.0, 1.0]。基準値 0.6 から各シグナルを加減算し 
 時点でトリガが呼ぶ。次の再計算を待たない。進行中の投稿（`pending` 〜 `scored`）は
 数え続ける —— 除くと、解決フローが紐付けた直後の数え直しが常に0件になるため。
 
+**`0016` は `spots` 側しか直していなかった（`0019` で補完）。** 上の「効く先が4つ」は
+`spots` のカウンタについての話で、**隣の `spot_facet_stats` は `posts.status` を
+一切見ていなかった**。残っていた実害は2つ:
+
+1. **「初」の座が非公開の投稿に押さえられたまま固定される。** `record_facet_post` は
+   `first_post_id = COALESCE(s.first_post_id, EXCLUDED.first_post_id)` なので、
+   一度埋まると空かない（`ON DELETE SET NULL` はあるが、非公開は削除ではない）。
+   攻撃者が多数のファセット組み合わせで先に「初」を取ってから保留帯に落ちると、
+   **見えない投稿が椅子を永久に占有し、そのファセットの `first_in_facet` は以後
+   誰にも出ない。** M-7 と同型の「攻撃者の投稿だけが消えて被害が残る」構図で、
+   CLAUDE.md の中核（「1位の椅子を大量に用意する」「後発でも発見者になれる」）を直接潰す
+2. **`v_grain_health.servable_facet_count`（`f.post_count >= 5`）が非公開を数える。**
+   `docs/01 §4.2` はこれを「実際に配信される椅子の数」として Blue-Green の採否判断に
+   使っているが、実際に配信される椅子は `rebuild_ranking_entries` が `published` の母数から
+   数えた facet なので、**この指標は上振れする**
+
+`0019` の塞ぎ方:
+
+| 仕掛け | 効き方 |
+|---|---|
+| `release_facet_first(post_id)` | 非公開になった投稿が押さえている座を **NULL に戻す**。`record_facet_post` の `COALESCE` に乗るので、**次の適格な投稿が自動で座を取る** |
+| `reclaim_facet_first(post_id)` | レビューで復帰したら、**空いているときだけ**座を返す。誤検知で「初」を永久に失わないため。適格だった事実は `post_rarity_scores.breakdown` の `first_combination` が持つ（`is_first_bonus_eligible()` を呼び直さないのは、24時間ルールが `first_post_id` を読むため循環するのと、trust 帯がまだ `held` でもレビューが明示的に公開を許可しているため） |
+| `recount_facet_stats_for_post(post_id)` | ファセットの件数も `spots` と同じ規則で数え直す（進行中は数え、`hidden` だけ外す） |
+
+**受け入れ条件**: smoke_test §35 の9点（座が空く / 件数から外れる / 後発が座を取れる /
+既に取られた座は奪い返さない / 空いたままなら復帰で返る）。
+
 ### SEC-TRUST-03（MUST）スキーマ
 
 ```sql
@@ -622,14 +649,21 @@ CREATE TABLE post_trust_scores (
      0行のままだった。`ranking_rebuild_queue` に積み、`v_recognition_debt` で
      滞留を見えるようにした（**キューが掃かれるまでは破れたまま**なので、
      ジョブ側の実装が要る。T-19 と同時に入れること）
-6. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
+6. ~~**「初」の座が非公開で解放されない**~~
+   **✅ 完了（`0019_facet_first_release.sql`）**
+   - 3 で `spots` のカウンタは直したが、**隣の `spot_facet_stats` を見ていなかった**。
+     保留帯に落ちた投稿が「初」の椅子を永久占有し、そのファセットの `first_in_facet` が
+     以後誰にも出なくなっていた
+   - 座を NULL に戻して `record_facet_post` の `COALESCE` に乗せ、復帰時は
+     **空いているときだけ**返す。ファセットの件数も `spots` と同じ規則に揃えた
+7. **SEC-PRIV-01 の CI テスト**（EXIF除去検証）。ingest 実装（T-13）より先に
    テストだけ書いておく（実装がテストを追う形にする）
-7. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
-8. **SEC-API-02 のレート制限**（T-19 内）
-9. **SEC-VOTE-01 のペアトークン**（T-19 内）
-10. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
+8. **SEC-AUTH-02 のトークン検証ミドルウェア**（API 実装 T-19 の最初のコミット）
+9. **SEC-API-02 のレート制限**（T-19 内）
+10. **SEC-VOTE-01 のペアトークン**（T-19 内）
+11. **SEC-TRUST-01/02 の呼び出し**（T-13 内）。判定関数そのものは 1 で実装済み。
    残るのは `post_integrity_checks` の生値を `calc_trust_score()` の入力 jsonb に
    組み立てる部分と、`device_attestation` の有効化（T-20 のクライアント実装後）
-11. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
+12. IaC を書く際に §3 のフラグ群を最初から入れる（後付けは事故る）
 
 各PRは対応する SEC-ID を本文に記載し、受け入れ条件のテストを含めること。

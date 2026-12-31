@@ -142,6 +142,11 @@ API は `v_post_recognition`（両者の UNION）だけを見る。**公開中�
 
 判定は `is_first_bonus_eligible(post_id, grain_version_id)` に集約してある（`0012`）。
 **`record_facet_post` の `p_eligible` にリテラルの `true` を渡さないこと。**
+
+**非公開になった投稿は「初」の座を手放す（`0019`）。** `first_post_id` は一度埋まると
+`COALESCE` で空かないので、保留帯に落ちた投稿が椅子を永久占有し、そのファセットの
+`first_in_facet` が以後誰にも出なくなっていた。可視性トリガが `release_facet_first()` /
+`reclaim_facet_first()` を呼ぶ。**「初」の座を触る経路を他に作らないこと。**
 落ちた理由は `first_bonus_eligibility()` が jsonb で返す。
 チェック未実施は「通過」扱いにしない（チェックを飛ばす経路がそのまま抜け道になる）。
 
@@ -151,7 +156,7 @@ API は `v_post_recognition`（両者の UNION）だけを見る。**公開中�
 
 ```
 docs/          設計ドキュメント（日本語）
-db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0018、連番・追記のみ）
+db/migrations/ PostgreSQL 16 + PostGIS スキーマ（0001〜0019、連番・追記のみ）
 db/tests/      スキーマと関数のスモークテスト
 scoring/       ファセット導出規則（標準ライブラリのみ）
 core/          デプロイ単位が共有するドメイン層（h3-py + psycopg）

@@ -2009,6 +2009,123 @@ END;
 $$;
 
 
+
+-- ---------------------------------------------------------------------------
+-- 35. 0019 非公開になった投稿は「初」の座を手放す（R-05 / R-06）
+-- ---------------------------------------------------------------------------
+\echo ''
+\echo '== 35. 0019 非公開になった投稿は「初」の座を手放す =='
+
+DO $$
+DECLARE
+    v_grain  smallint := (SELECT v FROM t_grain WHERE k = 'grain');
+    v_spot   uuid     := (SELECT v FROM t_ids   WHERE k = 'spot_a');
+    v_rs     smallint := (SELECT id FROM scoring_rulesets WHERE is_active);
+    v_trs    smallint := (SELECT id FROM trust_rulesets   WHERE is_active LIMIT 1);
+    v_bad    uuid;   -- 荒らし役
+    v_next   uuid;   -- 後から来た人
+    v_solo   uuid;   -- 誰も座を取りに来なかったファセットの投稿
+    v_a1     uuid := (SELECT id FROM users WHERE handle = 'user5');
+    v_a2     uuid := (SELECT id FROM users WHERE handle = 'user6');
+    v_facet  bigint;
+    v_dummy  boolean;
+
+    -- このテスト専用のファセット（他の節と衝突させない）
+    c_sector  constant smallint      := 7;
+    c_weather constant weather_kind  := 'fog';
+    c_slot    constant timeslot_kind := 'dusk';
+    c_season  constant season_kind   := 'summer';
+BEGIN
+    -- ---- 荒らし役が「初」を取る ----
+    INSERT INTO posts (author_id, status, captured_at, weather, timeslot, season)
+    VALUES (v_a1, 'published', now() - interval '2 days', c_weather, c_slot, c_season)
+    RETURNING id INTO v_bad;
+
+    INSERT INTO post_spot_assignment (post_id, grain_version_id, spot_id, h3_index,
+                                      bearing_sector, bind_method)
+    VALUES (v_bad, v_grain, v_spot, 617700169958293503, c_sector, 'poi');
+
+    v_dummy := record_facet_post(v_grain, v_spot, c_sector, c_weather, c_slot, c_season,
+                                 v_bad, now() - interval '2 days', true);
+    PERFORM assert_true(v_dummy, '前提: 荒らし役がそのファセットの「初」を取る');
+
+    -- 「初」ボーナスを受け取った事実を残す（復帰時に座を返す根拠になる）
+    INSERT INTO post_rarity_scores (post_id, grain_version_id, ruleset_id, rarity_score, breakdown)
+    VALUES (v_bad, v_grain, v_rs, 20.0,
+            '{"base":12.0,"first_combination":8.0,"revival":0.0}'::jsonb);
+
+    SELECT id INTO v_facet FROM spot_facet_stats
+     WHERE grain_version_id = v_grain AND spot_id = v_spot
+       AND bearing_sector = c_sector AND weather = c_weather;
+
+    -- ---- 保留帯に落ちて非公開になる ----
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_bad, v_trs, 0.10, '{}'::jsonb, 'held');
+
+    PERFORM assert_eq((SELECT status FROM posts WHERE id = v_bad), 'hidden'::post_status,
+        '前提: 保留帯の判定で非公開になる');
+    PERFORM assert_true(
+        (SELECT first_post_id IS NULL FROM spot_facet_stats WHERE id = v_facet),
+        '非公開になると「初」の座が空く（見えない投稿が椅子を占有しない）');
+    PERFORM assert_eq(
+        (SELECT post_count FROM spot_facet_stats WHERE id = v_facet),
+        0, 'ファセットの件数からも非公開が外れる（v_grain_health の指標が上振れしない）');
+
+    -- ---- 後から来た人が座を取れる ----
+    INSERT INTO posts (author_id, status, captured_at, weather, timeslot, season)
+    VALUES (v_a2, 'published', now(), c_weather, c_slot, c_season)
+    RETURNING id INTO v_next;
+
+    INSERT INTO post_spot_assignment (post_id, grain_version_id, spot_id, h3_index,
+                                      bearing_sector, bind_method)
+    VALUES (v_next, v_grain, v_spot, 617700169958293503, c_sector, 'poi');
+
+    v_dummy := record_facet_post(v_grain, v_spot, c_sector, c_weather, c_slot, c_season,
+                                 v_next, now(), true);
+    PERFORM assert_true(v_dummy,
+        '座が空いたので後発でも「初」が取れる（原則3。1位の椅子を大量に用意する）');
+
+    -- ---- 荒らし役がレビューで復帰しても、座は奪い返さない ----
+    PERFORM release_post_from_hold(v_bad);
+    PERFORM assert_eq(
+        (SELECT first_post_id FROM spot_facet_stats WHERE id = v_facet),
+        v_next, '復帰しても、既に他の人が取った座は奪い返さない（座は1つしかない）');
+    PERFORM assert_eq(
+        (SELECT post_count FROM spot_facet_stats WHERE id = v_facet),
+        2, '復帰すればファセットの件数には戻る');
+
+    -- ---- 誰も取りに来ていなければ、復帰で座が返る ----
+    -- 誤検知で保留帯に落ちた投稿が「初」を永久に失わないようにするため。
+    INSERT INTO posts (author_id, status, captured_at, weather, timeslot, season)
+    VALUES (v_a1, 'published', now(), 'fog', 'night', 'summer')
+    RETURNING id INTO v_solo;
+
+    INSERT INTO post_spot_assignment (post_id, grain_version_id, spot_id, h3_index,
+                                      bearing_sector, bind_method)
+    VALUES (v_solo, v_grain, v_spot, 617700169958293503, 5::smallint, 'poi');
+
+    v_dummy := record_facet_post(v_grain, v_spot, 5::smallint, 'fog'::weather_kind,
+                                 'night'::timeslot_kind, 'summer'::season_kind,
+                                 v_solo, now(), true);
+    INSERT INTO post_rarity_scores (post_id, grain_version_id, ruleset_id, rarity_score, breakdown)
+    VALUES (v_solo, v_grain, v_rs, 20.0,
+            '{"base":12.0,"first_combination":8.0,"revival":0.0}'::jsonb);
+
+    INSERT INTO post_trust_scores (post_id, ruleset_id, trust_score, signals, band)
+    VALUES (v_solo, v_trs, 0.10, '{}'::jsonb, 'held');
+    PERFORM assert_true(
+        (SELECT first_post_id IS NULL FROM spot_facet_stats
+          WHERE grain_version_id = v_grain AND spot_id = v_spot AND bearing_sector = 5),
+        '前提: 非公開で座が空いている');
+
+    PERFORM release_post_from_hold(v_solo);
+    PERFORM assert_eq(
+        (SELECT first_post_id FROM spot_facet_stats
+          WHERE grain_version_id = v_grain AND spot_id = v_spot AND bearing_sector = 5),
+        v_solo, '空いたままなら、レビュー復帰で「初」の座が返る（誤検知で永久に失わない）');
+END;
+$$;
+
 \echo ''
 \echo 'ALL SMOKE TESTS PASSED'
 ROLLBACK;

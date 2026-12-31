@@ -350,7 +350,7 @@ MVPの構成目標は **固定費をPostgreSQLと採点ワーカーの2つだけ
 | ②希少性の一括計算 | `jobs/` | `recompute_rarity_for_grain`（SQL） | ✅ 実装済み（T-21） |
 | 粒度再計算ジョブ | `jobs/` | `core/recalc.py` | ✅ 実装済み（T-21） |
 | ランキング再生成 | pg_cron | `rebuild_ranking_entries`（SQL） | ✅ 実装済み |
-| モデレーション（保留帯の非公開化） | — | `post_trust_held_hides_trg` / `release_post_from_hold` / `recount_spot_stats`（SQL） | **トリガは実装済み（`0015`〜`0018`）。レビューUIは未着手（T-34）** |
+| モデレーション（保留帯の非公開化） | — | `post_trust_held_hides_trg` / `release_post_from_hold` / `recount_spot_stats` / `release_facet_first`（SQL） | **トリガは実装済み（`0015`〜`0019`）。レビューUIは未着手（T-34）** |
 | 再生成キューの掃き出し | pg_cron | `ranking_rebuild_queue`（テーブルのみ） | **キューに積む側だけ実装済み（`0018`）。掃くジョブは未着手** —— 掃かれるまで docs/01 §9.5 の不変条件は破れたまま |
 
 **APIが読んでよいビューの一覧は `docs/04 §4`（SEC-API-03）にある。** `api/` を書き始める前に
